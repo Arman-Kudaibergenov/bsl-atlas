@@ -5,6 +5,7 @@ Provides incremental indexing and hybrid search capabilities.
 
 import hashlib
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -799,12 +800,19 @@ class VectorIndexer:
         logger.info(f"Parallel collected {len(all_chunks)} chunks from {len(files)} files")
         return all_chunks
 
-    def index_directory(self, directory: Path | None = None, sqlite_enabled: bool = False) -> dict[str, int]:
+    def index_directory(
+        self,
+        directory: Path | None = None,
+        sqlite_enabled: bool = False,
+        batch_files: int | None = None,
+    ) -> dict[str, int]:
         """Index all files in directory using parallel batch processing.
 
         Args:
             directory: Directory to index (default: config.source_path)
             sqlite_enabled: If True, skip metadata TXT files (handled by SQLite layer)
+            batch_files: Files per streaming batch (default: INDEX_BATCH_FILES env
+                or INDEX_BATCH_FILES class constant)
 
         Returns:
             Dict with counts per collection
@@ -817,65 +825,92 @@ class VectorIndexer:
         if sqlite_enabled:
             logger.info("SQLite layer active — skipping metadata files from ChromaDB indexing")
         else:
-            # Collect metadata files with parallel parsing
-            logger.info("Collecting metadata files (parallel)...")
             metadata_files = list(directory.rglob("*.txt"))
             logger.info(f"Found {len(metadata_files)} metadata files")
-
-            metadata_chunks = self._parallel_collect_chunks(
-                metadata_files, self.COLLECTION_METADATA, "metadata"
+            stats["metadata"] = self._index_files_batched(
+                metadata_files,
+                self.metadata_collection,
+                self.COLLECTION_METADATA,
+                "metadata",
+                "metadata_all",
+                batch_files,
             )
 
-            # Index metadata in sub-batches
-            if metadata_chunks:
-                stats["metadata"] = self._batch_index_chunks(
-                    self.metadata_collection,
-                    metadata_chunks,
-                    self.COLLECTION_METADATA,
-                    "metadata_all",
-                )
-
-        # Collect code files with parallel parsing
-        logger.info("Collecting code files (parallel)...")
         code_files = list(directory.rglob("*.bsl"))
         logger.info(f"Found {len(code_files)} code files")
-
-        code_chunks = self._parallel_collect_chunks(
-            code_files, self.COLLECTION_CODE, "code"
+        stats["code"] = self._index_files_batched(
+            code_files,
+            self.code_collection,
+            self.COLLECTION_CODE,
+            "code",
+            "code_all",
+            batch_files,
         )
 
-        # Index code in sub-batches
-        if code_chunks:
-            stats["code"] = self._batch_index_chunks(
-                self.code_collection,
-                code_chunks,
-                self.COLLECTION_CODE,
-                "code_all",
-            )
-
-        # Collect help files with parallel parsing
-        logger.info("Collecting help files (parallel)...")
         help_files = list(directory.rglob("*.html")) + list(directory.rglob("*.htm"))
         logger.info(f"Found {len(help_files)} help files")
-
-        help_chunks = self._parallel_collect_chunks(
-            help_files, self.COLLECTION_HELP, "help"
+        stats["help"] = self._index_files_batched(
+            help_files,
+            self.help_collection,
+            self.COLLECTION_HELP,
+            "help",
+            "help_final",
+            batch_files,
         )
-
-        # Index help in sub-batches
-        if help_chunks:
-            stats["help"] = self._batch_index_chunks(
-                self.help_collection,
-                help_chunks,
-                self.COLLECTION_HELP,
-                "help_final",
-            )
 
         logger.info(
             f"Indexing complete: {stats['metadata']} metadata, "
             f"{stats['code']} code, {stats['help']} help chunks"
         )
         return stats
+
+    # Files per streaming batch: collect → index → free memory before the
+    # next batch, instead of holding every chunk of the corpus in one list.
+    INDEX_BATCH_FILES = 500
+
+    def _index_files_batched(
+        self,
+        files: list[Path],
+        collection: "chromadb.Collection",
+        collection_name: str,
+        parser_method: str,
+        id_prefix: str,
+        batch_files: int | None = None,
+    ) -> int:
+        """Stream files through collect → index in batches of files.
+
+        Peak memory is one batch of chunks instead of the whole corpus
+        (a full codebase produces 100k+ chunks — hundreds of MB as a single
+        list). Each batch still goes through _batch_index_chunks, which
+        respects the ChromaDB upsert limit. Size is tunable via
+        INDEX_BATCH_FILES. Returns the total number of indexed chunks.
+        """
+        if batch_files is None:
+            try:
+                batch_files = max(
+                    1, int(os.getenv("INDEX_BATCH_FILES", str(self.INDEX_BATCH_FILES)))
+                )
+            except ValueError:
+                batch_files = self.INDEX_BATCH_FILES
+
+        total = 0
+        done = 0
+        log_every = batch_files * 10
+        for i in range(0, len(files), batch_files):
+            part = files[i : i + batch_files]
+            chunks = self._parallel_collect_chunks(part, collection_name, parser_method)
+            if chunks:
+                total += self._batch_index_chunks(
+                    collection, chunks, collection_name, id_prefix
+                )
+            done += len(part)
+            del chunks  # free the batch before collecting the next one
+            if done % log_every < batch_files or done >= len(files):
+                logger.info(
+                    f"Indexed {done}/{len(files)} files into {collection_name} "
+                    f"({total} chunks so far)"
+                )
+        return total
 
     def reindex_files_vector(
         self,
