@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 from pathlib import Path
 
 from ..parsers.code import CodeParser
@@ -342,6 +343,7 @@ class SQLiteStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.code_parser = CodeParser()
+        self._tl = threading.local()
         self._init_schema()
 
     # ------------------------------------------------------------------
@@ -349,7 +351,22 @@ class SQLiteStore:
     # ------------------------------------------------------------------
 
     def _get_conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        """Thread-local reused connection, created once per thread.
+
+        Previously every call opened a fresh connection (+PRAGMA setup) and
+        none of them were ever closed — `with conn` is a transaction context
+        (commit/rollback), not a close, so connections piled up until GC and
+        each call paid the connect+PRAGMA cost. Transactions still use
+        `with self._get_conn()`; only the connection object is reused now.
+        """
+        conn = getattr(self._tl, "conn", None)
+        if conn is None:
+            conn = self._new_conn()
+            self._tl.conn = conn
+        return conn
+
+    def _new_conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=120)
         conn.row_factory = sqlite3.Row
         conn.create_collation(
             "UNICODE_NOCASE",
@@ -358,6 +375,20 @@ class SQLiteStore:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
+
+    def _restore_conn_pragmas(self) -> None:
+        """Restore durable PRAGMAs after rebuild.
+
+        rebuild() relaxes durability on the reused thread-local connection
+        (synchronous=OFF, temp_store=MEMORY); leaving those in place would
+        keep post-rebuild writes unsafe to crash on.
+        """
+        try:
+            conn = self._get_conn()
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA temp_store=DEFAULT")
+        except sqlite3.Error as exc:
+            logger.warning(f"pragma restore after rebuild failed: {exc}")
 
     def _init_schema(self) -> None:
         with self._get_conn() as conn:
@@ -509,28 +540,33 @@ class SQLiteStore:
         """
         self._drop_tables()
 
-        with self._get_conn() as conn:
-            # Bulk-load: tables only (no secondary indices yet), relaxed durability.
-            conn.executescript(_SCHEMA_DDL)
-            self._migrate(conn)
-            conn.execute("PRAGMA synchronous=OFF")
-            conn.execute("PRAGMA temp_store=MEMORY")
+        try:
+            with self._get_conn() as conn:
+                # Bulk-load: tables only (no secondary indices yet), relaxed durability.
+                conn.executescript(_SCHEMA_DDL)
+                self._migrate(conn)
+                conn.execute("PRAGMA synchronous=OFF")
+                conn.execute("PRAGMA temp_store=MEMORY")
 
-            for file_path in bsl_files:
-                try:
-                    self._index_bsl_file(conn, file_path)
-                except Exception as exc:
-                    logger.warning(f"Skipping {file_path}: {exc}")
+                for file_path in bsl_files:
+                    try:
+                        self._index_bsl_file(conn, file_path)
+                    except Exception as exc:
+                        logger.warning(f"Skipping {file_path}: {exc}")
 
-            self._index_metadata_objects(conn, metadata_objects)
-            self._index_subscriptions(conn, subscriptions or [])
-            self._index_entry_points(conn, entry_points or [])
+                self._index_metadata_objects(conn, metadata_objects)
+                self._index_subscriptions(conn, subscriptions or [])
+                self._index_entry_points(conn, entry_points or [])
 
-            # Build indices once over the full data, THEN run index-dependent passes.
-            conn.executescript(_SCHEMA_INDICES)
-            self._resolve_edges(conn, only_unresolved=False)
-            self._resolve_indirect_handlers(conn)
-            self._compute_centrality(conn)
+                # Build indices once over the full data, THEN run index-dependent passes.
+                conn.executescript(_SCHEMA_INDICES)
+                self._resolve_edges(conn, only_unresolved=False)
+                self._resolve_indirect_handlers(conn)
+                self._compute_centrality(conn)
+        finally:
+            # The relaxed PRAGMAs live on the reused thread-local connection —
+            # restore durable settings so post-rebuild writes are safe to crash on.
+            self._restore_conn_pragmas()
 
         return self.stats()
 
