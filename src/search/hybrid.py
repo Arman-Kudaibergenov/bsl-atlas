@@ -5,9 +5,10 @@ Ported from comol/1c_code_metadata_mcp with improvements.
 
 import logging
 import re
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-import chromadb
+if TYPE_CHECKING:
+    import chromadb
 
 logger = logging.getLogger(__name__)
 
@@ -109,9 +110,9 @@ class HybridSearch:
 
     def __init__(
         self,
-        metadata_collection: chromadb.Collection,
-        code_collection: chromadb.Collection,
-        help_collection: chromadb.Collection,
+        metadata_collection: "chromadb.Collection",
+        code_collection: "chromadb.Collection",
+        help_collection: "chromadb.Collection",
         search_embedding_provider: EmbeddingProvider | None = None,
         reranker_url: str = "",
     ):
@@ -164,7 +165,7 @@ class HybridSearch:
 
     def _perform_hybrid_search(
         self,
-        collection: chromadb.Collection,
+        collection: "chromadb.Collection",
         query: str,
         limit: int = 10,
         where: dict | None = None,

@@ -5,17 +5,19 @@ Provides incremental indexing and hybrid search capabilities.
 
 import hashlib
 import logging
+import os
 from pathlib import Path
-from typing import Any
-
-import chromadb
-from chromadb.config import Settings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from typing import TYPE_CHECKING, Any
 
 from ..config import Config
 from ..parsers import CodeParser, HelpParser, MetadataParser
 from .embeddings import ChromaDBEmbeddingFunction, create_embedding_provider
 from .file_tracker import FileTracker
+
+if TYPE_CHECKING:
+    import chromadb
+    from chromadb.config import Settings
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,11 @@ class VectorIndexer:
         self.embedding_function = ChromaDBEmbeddingFunction(self.embedding_provider)
 
         # Initialize ChromaDB
+        # Lazy imports: heavy deps (chromadb ~1s, langchain_text_splitters) are
+        # only needed in full mode — keep INDEXING_MODE=fast startup light
+        import chromadb
+        from chromadb.config import Settings
+
         self.chroma_client = chromadb.PersistentClient(
             path=str(config.chroma_path),
             settings=Settings(anonymized_telemetry=False),
@@ -75,6 +82,8 @@ class VectorIndexer:
         self.file_tracker = FileTracker(tracker_db)
 
         # Text splitter
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+
         self.text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=config.chunk_size,
             chunk_overlap=config.chunk_overlap,
@@ -124,7 +133,7 @@ class VectorIndexer:
 
     def _add_to_collection_with_retry(
         self,
-        collection: chromadb.Collection,
+        collection: "chromadb.Collection",
         ids: list[str],
         contents: list[str],
         metadatas: list[dict[str, Any]],
@@ -186,7 +195,7 @@ class VectorIndexer:
 
     def _add_to_collection(
         self,
-        collection: chromadb.Collection,
+        collection: "chromadb.Collection",
         documents: list[dict[str, Any]],
         id_prefix: str,
     ):
@@ -519,6 +528,9 @@ class VectorIndexer:
                                 "functions": fn.name,
                                 "module_type": fn.module_type,
                                 "is_export": fn.is_export,
+                                # Disambiguates same-named functions across
+                                # #Если/#Иначе preprocessor branches (issue #9)
+                                "line_start": fn.line_start,
                             }
 
                             # Smart chunking: one chunk per symbol; only split if
@@ -598,16 +610,25 @@ class VectorIndexer:
     CHROMA_MAX_BATCH = 5000
 
     @staticmethod
-    def _stable_id(source_file: str, name: str, chunk_index: int) -> str:
-        """Deterministic vector id = hash(source_file:name:chunk_index).
+    def _stable_id(
+        source_file: str, name: str, chunk_index: int, line_start: int | None = None
+    ) -> str:
+        """Deterministic vector id = hash(source_file:name:line:chunk_index).
 
         Replaces positional ids so a changed function overwrites its own vector
         in place (via upsert) instead of leaking a duplicate, and so a removed
         function's vector can be deleted by source_file. (design fix #1)
+
+        line_start disambiguates same-named functions declared in both branches
+        of #Если/#Иначе preprocessor conditionals (legal in BSL, only one branch
+        compiles). Without it both chunks collide on one id and the upsert
+        fails with DuplicateIDError. (issue #9)
         """
-        h = hashlib.sha256(
-            f"{source_file}::{name}::{chunk_index}".encode("utf-8", errors="replace")
-        ).hexdigest()[:32]
+        if line_start is not None:
+            key = f"{source_file}::{name}::{line_start}::{chunk_index}"
+        else:
+            key = f"{source_file}::{name}::{chunk_index}"
+        h = hashlib.sha256(key.encode("utf-8", errors="replace")).hexdigest()[:32]
         return f"fn_{h}"
 
     def _chunk_id(self, chunk: dict[str, Any], id_prefix: str, fallback_idx: int) -> str:
@@ -619,12 +640,14 @@ class VectorIndexer:
         name = md.get("name")
         chunk_index = md.get("chunk_index", 0)
         if source_file and name is not None:
-            return self._stable_id(source_file, name, chunk_index)
+            return self._stable_id(
+                source_file, name, chunk_index, md.get("line_start")
+            )
         return f"{id_prefix}_{fallback_idx}"
 
     def _batch_index_chunks(
         self,
-        collection: chromadb.Collection,
+        collection: "chromadb.Collection",
         chunks: list[dict[str, Any]],
         collection_name: str,
         id_prefix: str,
@@ -662,6 +685,27 @@ class VectorIndexer:
             ]
             contents = [chunk["content"] for chunk in batch_chunks]
             metadatas = [{k: v for k, v in chunk["metadata"].items()} for chunk in batch_chunks]
+
+            # Guard: drop duplicate ids inside the sub-batch instead of letting
+            # collection.upsert() abort the whole run with DuplicateIDError.
+            # Same-named functions in different #Если/#Иначе branches are
+            # disambiguated by line_start (issue #9); this guard covers any
+            # residual collisions (first occurrence wins).
+            seen_ids: set[str] = set()
+            keep: list[int] = []
+            for i, cid in enumerate(ids):
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    keep.append(i)
+                else:
+                    logger.warning(
+                        f"Duplicate chunk id {cid} in {collection_name} sub-batch "
+                        f"{batch_idx // self.CHROMA_MAX_BATCH + 1}; keeping first occurrence"
+                    )
+            if len(keep) < len(ids):
+                ids = [ids[i] for i in keep]
+                contents = [contents[i] for i in keep]
+                metadatas = [metadatas[i] for i in keep]
 
             try:
                 # Get embeddings bypassing ChromaDB validation wrapper (may contain None)
@@ -756,12 +800,19 @@ class VectorIndexer:
         logger.info(f"Parallel collected {len(all_chunks)} chunks from {len(files)} files")
         return all_chunks
 
-    def index_directory(self, directory: Path | None = None, sqlite_enabled: bool = False) -> dict[str, int]:
+    def index_directory(
+        self,
+        directory: Path | None = None,
+        sqlite_enabled: bool = False,
+        batch_files: int | None = None,
+    ) -> dict[str, int]:
         """Index all files in directory using parallel batch processing.
 
         Args:
             directory: Directory to index (default: config.source_path)
             sqlite_enabled: If True, skip metadata TXT files (handled by SQLite layer)
+            batch_files: Files per streaming batch (default: INDEX_BATCH_FILES env
+                or INDEX_BATCH_FILES class constant)
 
         Returns:
             Dict with counts per collection
@@ -774,65 +825,92 @@ class VectorIndexer:
         if sqlite_enabled:
             logger.info("SQLite layer active — skipping metadata files from ChromaDB indexing")
         else:
-            # Collect metadata files with parallel parsing
-            logger.info("Collecting metadata files (parallel)...")
             metadata_files = list(directory.rglob("*.txt"))
             logger.info(f"Found {len(metadata_files)} metadata files")
-
-            metadata_chunks = self._parallel_collect_chunks(
-                metadata_files, self.COLLECTION_METADATA, "metadata"
+            stats["metadata"] = self._index_files_batched(
+                metadata_files,
+                self.metadata_collection,
+                self.COLLECTION_METADATA,
+                "metadata",
+                "metadata_all",
+                batch_files,
             )
 
-            # Index metadata in sub-batches
-            if metadata_chunks:
-                stats["metadata"] = self._batch_index_chunks(
-                    self.metadata_collection,
-                    metadata_chunks,
-                    self.COLLECTION_METADATA,
-                    "metadata_all",
-                )
-
-        # Collect code files with parallel parsing
-        logger.info("Collecting code files (parallel)...")
         code_files = list(directory.rglob("*.bsl"))
         logger.info(f"Found {len(code_files)} code files")
-
-        code_chunks = self._parallel_collect_chunks(
-            code_files, self.COLLECTION_CODE, "code"
+        stats["code"] = self._index_files_batched(
+            code_files,
+            self.code_collection,
+            self.COLLECTION_CODE,
+            "code",
+            "code_all",
+            batch_files,
         )
 
-        # Index code in sub-batches
-        if code_chunks:
-            stats["code"] = self._batch_index_chunks(
-                self.code_collection,
-                code_chunks,
-                self.COLLECTION_CODE,
-                "code_all",
-            )
-
-        # Collect help files with parallel parsing
-        logger.info("Collecting help files (parallel)...")
         help_files = list(directory.rglob("*.html")) + list(directory.rglob("*.htm"))
         logger.info(f"Found {len(help_files)} help files")
-
-        help_chunks = self._parallel_collect_chunks(
-            help_files, self.COLLECTION_HELP, "help"
+        stats["help"] = self._index_files_batched(
+            help_files,
+            self.help_collection,
+            self.COLLECTION_HELP,
+            "help",
+            "help_final",
+            batch_files,
         )
-
-        # Index help in sub-batches
-        if help_chunks:
-            stats["help"] = self._batch_index_chunks(
-                self.help_collection,
-                help_chunks,
-                self.COLLECTION_HELP,
-                "help_final",
-            )
 
         logger.info(
             f"Indexing complete: {stats['metadata']} metadata, "
             f"{stats['code']} code, {stats['help']} help chunks"
         )
         return stats
+
+    # Files per streaming batch: collect → index → free memory before the
+    # next batch, instead of holding every chunk of the corpus in one list.
+    INDEX_BATCH_FILES = 500
+
+    def _index_files_batched(
+        self,
+        files: list[Path],
+        collection: "chromadb.Collection",
+        collection_name: str,
+        parser_method: str,
+        id_prefix: str,
+        batch_files: int | None = None,
+    ) -> int:
+        """Stream files through collect → index in batches of files.
+
+        Peak memory is one batch of chunks instead of the whole corpus
+        (a full codebase produces 100k+ chunks — hundreds of MB as a single
+        list). Each batch still goes through _batch_index_chunks, which
+        respects the ChromaDB upsert limit. Size is tunable via
+        INDEX_BATCH_FILES. Returns the total number of indexed chunks.
+        """
+        if batch_files is None:
+            try:
+                batch_files = max(
+                    1, int(os.getenv("INDEX_BATCH_FILES", str(self.INDEX_BATCH_FILES)))
+                )
+            except ValueError:
+                batch_files = self.INDEX_BATCH_FILES
+
+        total = 0
+        done = 0
+        log_every = batch_files * 10
+        for i in range(0, len(files), batch_files):
+            part = files[i : i + batch_files]
+            chunks = self._parallel_collect_chunks(part, collection_name, parser_method)
+            if chunks:
+                total += self._batch_index_chunks(
+                    collection, chunks, collection_name, id_prefix
+                )
+            done += len(part)
+            del chunks  # free the batch before collecting the next one
+            if done % log_every < batch_files or done >= len(files):
+                logger.info(
+                    f"Indexed {done}/{len(files)} files into {collection_name} "
+                    f"({total} chunks so far)"
+                )
+        return total
 
     def reindex_files_vector(
         self,
