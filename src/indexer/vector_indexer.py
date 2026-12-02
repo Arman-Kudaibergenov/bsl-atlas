@@ -519,6 +519,9 @@ class VectorIndexer:
                                 "functions": fn.name,
                                 "module_type": fn.module_type,
                                 "is_export": fn.is_export,
+                                # Disambiguates same-named functions across
+                                # #Если/#Иначе preprocessor branches (issue #9)
+                                "line_start": fn.line_start,
                             }
 
                             # Smart chunking: one chunk per symbol; only split if
@@ -598,16 +601,25 @@ class VectorIndexer:
     CHROMA_MAX_BATCH = 5000
 
     @staticmethod
-    def _stable_id(source_file: str, name: str, chunk_index: int) -> str:
-        """Deterministic vector id = hash(source_file:name:chunk_index).
+    def _stable_id(
+        source_file: str, name: str, chunk_index: int, line_start: int | None = None
+    ) -> str:
+        """Deterministic vector id = hash(source_file:name:line:chunk_index).
 
         Replaces positional ids so a changed function overwrites its own vector
         in place (via upsert) instead of leaking a duplicate, and so a removed
         function's vector can be deleted by source_file. (design fix #1)
+
+        line_start disambiguates same-named functions declared in both branches
+        of #Если/#Иначе preprocessor conditionals (legal in BSL, only one branch
+        compiles). Without it both chunks collide on one id and the upsert
+        fails with DuplicateIDError. (issue #9)
         """
-        h = hashlib.sha256(
-            f"{source_file}::{name}::{chunk_index}".encode("utf-8", errors="replace")
-        ).hexdigest()[:32]
+        if line_start is not None:
+            key = f"{source_file}::{name}::{line_start}::{chunk_index}"
+        else:
+            key = f"{source_file}::{name}::{chunk_index}"
+        h = hashlib.sha256(key.encode("utf-8", errors="replace")).hexdigest()[:32]
         return f"fn_{h}"
 
     def _chunk_id(self, chunk: dict[str, Any], id_prefix: str, fallback_idx: int) -> str:
@@ -619,7 +631,9 @@ class VectorIndexer:
         name = md.get("name")
         chunk_index = md.get("chunk_index", 0)
         if source_file and name is not None:
-            return self._stable_id(source_file, name, chunk_index)
+            return self._stable_id(
+                source_file, name, chunk_index, md.get("line_start")
+            )
         return f"{id_prefix}_{fallback_idx}"
 
     def _batch_index_chunks(
@@ -662,6 +676,27 @@ class VectorIndexer:
             ]
             contents = [chunk["content"] for chunk in batch_chunks]
             metadatas = [{k: v for k, v in chunk["metadata"].items()} for chunk in batch_chunks]
+
+            # Guard: drop duplicate ids inside the sub-batch instead of letting
+            # collection.upsert() abort the whole run with DuplicateIDError.
+            # Same-named functions in different #Если/#Иначе branches are
+            # disambiguated by line_start (issue #9); this guard covers any
+            # residual collisions (first occurrence wins).
+            seen_ids: set[str] = set()
+            keep: list[int] = []
+            for i, cid in enumerate(ids):
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    keep.append(i)
+                else:
+                    logger.warning(
+                        f"Duplicate chunk id {cid} in {collection_name} sub-batch "
+                        f"{batch_idx // self.CHROMA_MAX_BATCH + 1}; keeping first occurrence"
+                    )
+            if len(keep) < len(ids):
+                ids = [ids[i] for i in keep]
+                contents = [contents[i] for i in keep]
+                metadatas = [metadatas[i] for i in keep]
 
             try:
                 # Get embeddings bypassing ChromaDB validation wrapper (may contain None)
