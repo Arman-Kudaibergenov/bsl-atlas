@@ -30,7 +30,12 @@ def resolve_model_name(model: str | None, provider: str) -> str | None:
         return _OLLAMA_TO_OPENROUTER[model]
     return model
 
-from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
+# Lazy chromadb: the heavy dependency is only needed in full mode —
+# INDEXING_MODE=fast (SQLite only) must not pay for it at import time
+# (src.indexer/__init__ and src.main import this module unconditionally).
+# Simple type aliases keep the duck-typed wrapper's call signatures.
+Documents = list[str]
+Embeddings = list[list[float]]
 
 logger = logging.getLogger(__name__)
 
@@ -647,11 +652,28 @@ def create_embedding_provider(
     return primary
 
 
-class ChromaDBEmbeddingFunction(EmbeddingFunction):
-    """Wrapper to use EmbeddingProvider with ChromaDB."""
+class ChromaDBEmbeddingFunction:
+    """Duck-typed wrapper to use EmbeddingProvider with ChromaDB collections.
+
+    Not a chromadb.EmbeddingFunction subclass on purpose: chromadb calls the
+    object directly (ef(input=...)), so subclassing is not required, and
+    skipping it keeps chromadb out of module import time.
+    """
 
     def __init__(self, provider: EmbeddingProvider):
         self._provider = provider
+
+    @staticmethod
+    def name() -> str:
+        """chromadb calls this on get_or_create_collection to compare the
+        persisted embedding-function config; custom wrappers persist no config.
+        """
+        return "custom"
+
+    def get_config(self) -> dict:
+        """Serializable config for chromadb collection configuration (empty:
+        the provider is constructed outside chromadb's registry)."""
+        return {}
 
     def __call__(self, input: Documents) -> Embeddings:
         """Generate embeddings for ChromaDB."""

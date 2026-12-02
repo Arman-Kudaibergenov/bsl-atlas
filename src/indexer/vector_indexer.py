@@ -6,16 +6,17 @@ Provides incremental indexing and hybrid search capabilities.
 import hashlib
 import logging
 from pathlib import Path
-from typing import Any
-
-import chromadb
-from chromadb.config import Settings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from typing import TYPE_CHECKING, Any
 
 from ..config import Config
 from ..parsers import CodeParser, HelpParser, MetadataParser
 from .embeddings import ChromaDBEmbeddingFunction, create_embedding_provider
 from .file_tracker import FileTracker
+
+if TYPE_CHECKING:
+    import chromadb
+    from chromadb.config import Settings
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,11 @@ class VectorIndexer:
         self.embedding_function = ChromaDBEmbeddingFunction(self.embedding_provider)
 
         # Initialize ChromaDB
+        # Lazy imports: heavy deps (chromadb ~1s, langchain_text_splitters) are
+        # only needed in full mode — keep INDEXING_MODE=fast startup light
+        import chromadb
+        from chromadb.config import Settings
+
         self.chroma_client = chromadb.PersistentClient(
             path=str(config.chroma_path),
             settings=Settings(anonymized_telemetry=False),
@@ -75,6 +81,8 @@ class VectorIndexer:
         self.file_tracker = FileTracker(tracker_db)
 
         # Text splitter
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+
         self.text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=config.chunk_size,
             chunk_overlap=config.chunk_overlap,
@@ -124,7 +132,7 @@ class VectorIndexer:
 
     def _add_to_collection_with_retry(
         self,
-        collection: chromadb.Collection,
+        collection: "chromadb.Collection",
         ids: list[str],
         contents: list[str],
         metadatas: list[dict[str, Any]],
@@ -186,7 +194,7 @@ class VectorIndexer:
 
     def _add_to_collection(
         self,
-        collection: chromadb.Collection,
+        collection: "chromadb.Collection",
         documents: list[dict[str, Any]],
         id_prefix: str,
     ):
@@ -638,7 +646,7 @@ class VectorIndexer:
 
     def _batch_index_chunks(
         self,
-        collection: chromadb.Collection,
+        collection: "chromadb.Collection",
         chunks: list[dict[str, Any]],
         collection_name: str,
         id_prefix: str,
