@@ -837,7 +837,7 @@ class VectorIndexer:
     def reindex_files_vector(
         self,
         changed_files: list[Path],
-        deleted_files: list[Path] | None = None,
+        deleted_files: list[Path | str] | None = None,
     ) -> dict[str, int]:
         """Incremental vector delta: delete stale vectors, re-embed changed files.
 
@@ -845,8 +845,9 @@ class VectorIndexer:
         `source_file` (handles removed/renamed functions too), then for changed
         files re-collect and re-embed. Stable ids + upsert keep it idempotent.
         """
-        deleted_files = deleted_files or []
-        affected = list(changed_files) + list(deleted_files)
+        # detect_changes() reports deleted modules as string keys
+        deleted_files = [Path(f) for f in deleted_files or []]
+        affected = list(changed_files) + deleted_files
 
         deleted_vectors = 0
         for f in affected:

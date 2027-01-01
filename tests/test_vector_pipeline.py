@@ -247,3 +247,38 @@ def test_chromadb_module_type_in_metadata(tmp_path):
     print(f"\n  Chunks: {len(ids)} total, "
           f"{len(common_results['ids'])} CommonModule, "
           f"{len(obj_results['ids'])} ObjectModule")
+
+
+def test_reindex_edited_and_deleted_module_together(tmp_path, monkeypatch):
+    """An edited module keeps its vectors when another one is deleted in the same pass."""
+    from src.config import Config
+    from src.indexer import vector_indexer
+    from src.storage.sqlite_store import SQLiteStore
+
+    class FakeProvider:
+        def embed_documents(self, texts): return _fake_embed(texts)
+        def embed_query(self, text): return _fake_embed([text])[0]
+        def embed_raw(self, texts): return _fake_embed(texts)
+
+    monkeypatch.setattr(vector_indexer, "create_embedding_provider", lambda **_: FakeProvider())
+    source = tmp_path / "source"
+    edited = _write_bsl(source, "cf/CommonModules/МодульА/Ext/Module.bsl", BSL_COMMON_MODULE)
+    deleted = _write_bsl(source, "cf/Documents/Документ1/Ext/ObjectModule.bsl", BSL_OBJECT_MODULE)
+    store = SQLiteStore(tmp_path / "index.db")
+    store.rebuild([edited, deleted], [])
+    indexer = vector_indexer.VectorIndexer(
+        Config(source_path=source, chroma_path=tmp_path / "chroma"), graph_store=store
+    )
+    indexer.reindex_files_vector([edited, deleted])
+
+    edited.write_text(
+        BSL_COMMON_MODULE.replace("НайтиКонтрагента", "НайтиПоИНН"), encoding="utf-8"
+    )
+    deleted.unlink()
+    changed_files, deleted_files = store.detect_changes(source)
+    store.update(changed_files, deleted_keys=deleted_files)
+    indexer.reindex_files_vector(changed_files, deleted_files)
+
+    metas = indexer.code_collection.get(include=["metadatas"])["metadatas"]
+    assert {m["source_file"] for m in metas} == {str(edited)}
+    assert "НайтиПоИНН" in {m["name"] for m in metas}
