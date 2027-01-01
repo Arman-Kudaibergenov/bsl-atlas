@@ -169,6 +169,40 @@ class TestIndirectParsing:
 
 
 # ---------------------------------------------------------------------------
+# Attribute parsing
+# ---------------------------------------------------------------------------
+
+CATALOG_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+  <Catalog uuid="cat-1">
+    <Properties><Name>Контрагенты</Name></Properties>
+    <ChildObjects>
+      <Attribute uuid="attr-1">
+        <Properties>
+          <Name>ИНН</Name><Type><v8:Type>xs:string</v8:Type></Type><FillChecking>ShowError</FillChecking>
+        </Properties>
+      </Attribute>
+      <Attribute uuid="attr-2">
+        <Properties>
+          <Name>КПП</Name><Type><v8:Type>xs:string</v8:Type></Type><FillChecking>DontCheck</FillChecking>
+        </Properties>
+      </Attribute>
+    </ChildObjects>
+  </Catalog>
+</MetaDataObject>
+"""
+
+
+class TestAttributeParsing:
+    def test_required_attribute(self, tmp_path):
+        path = tmp_path / "Catalogs" / "Контрагенты.xml"
+        path.parent.mkdir()
+        path.write_text(CATALOG_XML, encoding="utf-8")
+        [catalog] = MetadataXMLParser().parse_directory(tmp_path)
+        assert {a.name: a.is_required for a in catalog.attributes} == {"ИНН": True, "КПП": False}
+
+
+# ---------------------------------------------------------------------------
 # Indirect handler resolution
 # ---------------------------------------------------------------------------
 

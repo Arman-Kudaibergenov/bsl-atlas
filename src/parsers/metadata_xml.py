@@ -245,7 +245,7 @@ class MetadataXMLParser:
             type_el = self._find_child(attr_el, "Type")
             if type_el is not None:
                 type_ref = self._parse_type_from_props(attr_el)
-            is_required = self._get_child_text(attr_el, "FillChecking") == "ErrorIfNotFilled"
+            is_required = self._get_child_text(attr_el, "FillChecking") == "ShowError"
             return Attribute(name=name, type_ref=type_ref, is_required=is_required)
 
         name = self._get_child_text(props, "Name")
@@ -253,7 +253,7 @@ class MetadataXMLParser:
             return None
 
         type_ref = self._parse_type_from_props(props)
-        is_required = self._get_child_text(props, "FillChecking") == "ErrorIfNotFilled"
+        is_required = self._get_child_text(props, "FillChecking") == "ShowError"
 
         return Attribute(name=name, type_ref=type_ref, is_required=is_required)
 
